@@ -1,0 +1,59 @@
+# Fork of skwd-steam from skwd-deck (https://github.com/liixini/skwd-deck, MIT, by liixini).
+# Upstream commit: see ../UPSTREAM-COMMIT. Workspace settings from upstream are folded in here.
+[package]
+name = "ricelin-steam"
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.93"
+license = "MIT"
+description = "Steam Workshop helper for the Ricelin shell (Wallpaper Engine items via the Steam client)"
+
+[[bin]]
+name = "ricelin-steam"
+path = "src/main.rs"
+
+[dependencies]
+steamworks = "0.13.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", default-features = false, features = ["rt", "macros", "time"] }
+
+[patch.crates-io]
+steamworks = { path = "vendor/steamworks" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
+
+[lints.rust]
+unsafe_code = "allow"
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+pedantic = { level = "deny", priority = -1 }
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+doc_markdown = "allow"
+must_use_candidate = "allow"
+cast_precision_loss = "allow"
+cast_possible_truncation = "allow"
+cast_possible_wrap = "allow"
+cast_sign_loss = "allow"
+cast_lossless = "allow"
+float_cmp = "allow"
+similar_names = "allow"
+many_single_char_names = "allow"
+borrow_as_ptr = "allow"
+unreadable_literal = "allow"
+case_sensitive_file_extension_comparisons = "allow"
+too_many_arguments = "allow"
+type_complexity = "allow"
+module_name_repetitions = "allow"
+too_many_lines = "allow"
+manual_let_else = "deny"
+map_unwrap_or = "deny"
+await_holding_lock = "deny"
+unused_async = "deny"

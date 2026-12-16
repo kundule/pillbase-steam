@@ -1,0 +1,487 @@
+//! Ricelin: long-running session for the shell's Workshop tab. One Steam connection for as long as the tab is
+//! open (Steam shows "Playing Wallpaper Engine" once, instead of flickering per command).
+//!
+//! stdin: one JSON request per line, `{"req": <any>, "cmd": "<command>", ...}`
+//!   status                       -> {logged_on, account, persona}
+//!   search  {query, query_type, days, page, tags, excluded_tags}
+//!                                -> {total, page, results: [...]}
+//!   details {ids: [..]}          -> {total, page, results: [...]} (with children = required items)
+//!   inventory {ids?: [..]}       -> {subscribed: [..], installed: {id: folder}, downloading: {id: progress}}
+//!   subscribe {ids: [..]}        -> {queued: [..]} at once; then "download" events
+//!   unsubscribe {ids: [..]}      -> {unsubscribed: [..], errors: {id: message}}
+//!   quit
+//! stdout: replies `{"req", "ok": true, "data"}` / `{"req", "ok": false, "error"}` and events:
+//!   {"event": "ready", account, persona}          once, after Steam connected
+//!   {"event": "error", message}                   Steam unavailable (the session then exits)
+//!   {"event": "names", names: {steam_id: name}}   creator names Steam loaded after a search
+//!   {"event": "download", id, status, progress, message, folder, required_by?}
+//!       status: subscribing | downloading | installed | error
+//! The session ends when stdin closes. Downloads already handed to Steam keep going without it.
+use std::collections::{HashMap, HashSet};
+use std::io::{BufRead, Write};
+use std::path::Path;
+use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+use steamworks::{Client, ItemState, PersonaStateChange, PublishedFileId, SteamId};
+
+use crate::policy;
+use crate::search::{self, Page};
+use crate::search_params::SearchParams;
+
+const APP_ID: u32 = 431_960;
+const TICK: Duration = Duration::from_millis(50);
+const DOWNLOAD_TICK: Duration = Duration::from_millis(250);
+/// Steam has not started a download it accepted: give up (upstream's rule)
+const IDLE_LIMIT: Duration = Duration::from_secs(15);
+const DOWNLOAD_LIMIT: Duration = Duration::from_mins(30);
+
+/// Results of Steam callbacks, handed from the callback closures to the session loop
+enum Internal {
+    Page { req: Value, result: Result<Page, String> },
+    Subscribed { id: u64, result: Result<(), String> },
+    Children { id: u64, children: Vec<u64> },
+    Unsubscribed { req: Value, id: u64, result: Result<(), String> },
+    Persona(u64),
+}
+
+enum Stage {
+    Subscribing,
+    Downloading { idle_since: Option<Instant>, last: (u64, u64), reported: i64 },
+}
+
+struct Download {
+    required_by: Option<u64>,
+    stage: Stage,
+    started: Instant,
+}
+
+struct PendingUnsubscribe {
+    remaining: usize,
+    done: Vec<String>,
+    errors: serde_json::Map<String, Value>,
+}
+
+struct Session {
+    client: Client,
+    internal: Sender<Internal>,
+    downloads: HashMap<u64, Download>,
+    unsubscribes: HashMap<String, PendingUnsubscribe>,
+    /// owners we asked Steam about and still wait for
+    pending_names: HashSet<u64>,
+    names_ready: serde_json::Map<String, Value>,
+    last_download_tick: Instant,
+}
+
+fn emit(line: &Value) {
+    let mut out = std::io::stdout().lock();
+    let _ = writeln!(out, "{line}");
+    let _ = out.flush();
+}
+
+fn reply(req: &Value, data: &Value) {
+    emit(&json!({"req": req, "ok": true, "data": data}));
+}
+
+fn fail(req: &Value, error: &str) {
+    emit(&json!({"req": req, "ok": false, "error": error}));
+}
+
+fn ids_of(request: &Value) -> Vec<u64> {
+    request
+        .get("ids")
+        .and_then(Value::as_array)
+        .map(|ids| {
+            ids.iter()
+                .filter_map(|id| id.as_u64().or_else(|| id.as_str().and_then(|text| text.parse().ok())))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The dependency a Wallpaper Engine preset names in its project.json (its base wallpaper), if any
+fn project_dependency(folder: &str) -> Option<u64> {
+    let text = std::fs::read_to_string(Path::new(folder).join("project.json")).ok()?;
+    let project: Value = serde_json::from_str(&text).ok()?;
+    match project.get("dependency")? {
+        Value::String(id) => id.parse().ok(),
+        Value::Number(id) => id.as_u64(),
+        _ => None,
+    }
+}
+
+impl Session {
+    fn installed_folder(&self, item: PublishedFileId) -> Option<String> {
+        let state = self.client.ugc().item_state(item);
+        policy::install_complete(
+            state.contains(ItemState::INSTALLED),
+            state.contains(ItemState::DOWNLOADING),
+            state.contains(ItemState::NEEDS_UPDATE),
+        )
+        .then(|| self.client.ugc().item_install_info(item).map(|info| info.folder))
+        .flatten()
+    }
+
+    fn download_event(&self, id: u64, status: &str, progress: f64, message: &str, folder: &str) {
+        let mut event = json!({
+            "event": "download", "id": id.to_string(), "status": status, "progress": progress,
+            "message": message, "folder": folder,
+        });
+        if let Some(parent) = self.downloads.get(&id).and_then(|download| download.required_by) {
+            event["required_by"] = json!(parent.to_string());
+        }
+        emit(&event);
+    }
+
+    fn handle_request(&mut self, line: &str) -> bool {
+        let request: Value = match serde_json::from_str(line) {
+            Ok(value) => value,
+            Err(error) => {
+                fail(&Value::Null, &format!("bad request: {error}"));
+                return true;
+            }
+        };
+        let req = request.get("req").cloned().unwrap_or(Value::Null);
+        match request.get("cmd").and_then(Value::as_str).unwrap_or("") {
+            "status" => reply(&req, &self.status()),
+            "search" => {
+                let internal = self.internal.clone();
+                let req = req.clone();
+                search::start_search(&self.client, &SearchParams::decode(&request), move |result| {
+                    let _ = internal.send(Internal::Page { req, result });
+                });
+            }
+            "details" => {
+                let internal = self.internal.clone();
+                let req = req.clone();
+                search::start_details(&self.client, &ids_of(&request), move |result| {
+                    let _ = internal.send(Internal::Page { req, result });
+                });
+            }
+            "inventory" => reply(&req, &self.inventory(&ids_of(&request))),
+            "subscribe" => {
+                let ids = ids_of(&request);
+                if ids.is_empty() {
+                    fail(&req, "subscribe needs ids");
+                } else {
+                    for id in &ids {
+                        self.queue_download(*id, None);
+                    }
+                    reply(&req, &json!({"queued": ids.iter().map(u64::to_string).collect::<Vec<_>>()}));
+                }
+            }
+            "unsubscribe" => self.unsubscribe(&req, &ids_of(&request)),
+            "quit" => return false,
+            other => fail(&req, &format!("unknown command {other:?}")),
+        }
+        true
+    }
+
+    fn status(&self) -> Value {
+        json!({
+            "logged_on": self.client.user().logged_on(),
+            "account": self.client.user().steam_id().raw().to_string(),
+            "persona": self.client.friends().name(),
+        })
+    }
+
+    fn inventory(&self, ids: &[u64]) -> Value {
+        let subscribed: Vec<PublishedFileId> = self.client.ugc().subscribed_items(true);
+        let check: Vec<PublishedFileId> =
+            if ids.is_empty() { subscribed.clone() } else { ids.iter().copied().map(PublishedFileId).collect() };
+        let mut installed = serde_json::Map::new();
+        for item in check {
+            if let Some(folder) = self.installed_folder(item) {
+                installed.insert(item.0.to_string(), json!(folder));
+            }
+        }
+        let downloading: serde_json::Map<String, Value> = self
+            .downloads
+            .keys()
+            .map(|id| {
+                let (current, total) =
+                    self.client.ugc().item_download_info(PublishedFileId(*id)).unwrap_or((0, 0));
+                (id.to_string(), json!(policy::progress_fraction(current, total)))
+            })
+            .collect();
+        json!({
+            "subscribed": subscribed.iter().map(|item| item.0.to_string()).collect::<Vec<_>>(),
+            "installed": installed,
+            "downloading": downloading,
+        })
+    }
+
+    fn queue_download(&mut self, id: u64, required_by: Option<u64>) {
+        if self.downloads.contains_key(&id) {
+            return;
+        }
+        self.downloads.insert(id, Download { required_by, stage: Stage::Subscribing, started: Instant::now() });
+        let message = if required_by.is_some() { "Subscribing to a required item..." } else { "Subscribing..." };
+        self.download_event(id, "subscribing", 0.0, message, "");
+        let internal = self.internal.clone();
+        self.client.ugc().subscribe_item(PublishedFileId(id), move |result| {
+            let _ = internal.send(Internal::Subscribed { id, result: result.map_err(|error| format!("{error:?}")) });
+        });
+        // its required items (Steam "children"): presets need their base wallpaper
+        let internal = self.internal.clone();
+        search::start_details(&self.client, &[id], move |result| {
+            let children = result
+                .ok()
+                .and_then(|page| page.results.into_iter().next())
+                .and_then(|item| item.get("children").cloned())
+                .and_then(|children| serde_json::from_value::<Vec<String>>(children).ok())
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|child| child.parse().ok())
+                .collect();
+            let _ = internal.send(Internal::Children { id, children });
+        });
+    }
+
+    /// queue a required item unless it is already installed and subscribed
+    fn require(&mut self, parent: u64, child: u64) {
+        let subscribed = self.client.ugc().item_state(PublishedFileId(child)).contains(ItemState::SUBSCRIBED);
+        if subscribed && self.installed_folder(PublishedFileId(child)).is_some() {
+            return;
+        }
+        self.queue_download(child, Some(parent));
+    }
+
+    fn unsubscribe(&mut self, req: &Value, ids: &[u64]) {
+        if ids.is_empty() {
+            return fail(req, "unsubscribe needs ids");
+        }
+        let key = req.to_string();
+        self.unsubscribes
+            .insert(key, PendingUnsubscribe { remaining: ids.len(), done: Vec::new(), errors: serde_json::Map::new() });
+        for &id in ids {
+            let internal = self.internal.clone();
+            let req = req.clone();
+            self.client.ugc().unsubscribe_item(PublishedFileId(id), move |result| {
+                let _ = internal
+                    .send(Internal::Unsubscribed { req, id, result: result.map_err(|error| format!("{error:?}")) });
+            });
+        }
+    }
+
+    fn handle_internal(&mut self, message: Internal) {
+        match message {
+            Internal::Page { req, result } => match result {
+                Ok(page) => {
+                    self.request_names(&page.unknown_owners);
+                    reply(&req, &json!(page));
+                }
+                Err(error) => fail(&req, &error),
+            },
+            Internal::Subscribed { id, result } => match result {
+                Err(error) => {
+                    self.download_event(id, "error", 0.0, &format!("subscribe failed: {error}"), "");
+                    self.downloads.remove(&id);
+                }
+                Ok(()) => {
+                    if !self.client.ugc().download_item(PublishedFileId(id), true) {
+                        self.download_event(id, "error", 0.0, "Steam rejected the download", "");
+                        self.downloads.remove(&id);
+                    } else if let Some(download) = self.downloads.get_mut(&id) {
+                        download.stage = Stage::Downloading { idle_since: None, last: (0, 0), reported: -1 };
+                    }
+                }
+            },
+            Internal::Children { id, children } => {
+                for child in children {
+                    self.require(id, child);
+                }
+            }
+            Internal::Unsubscribed { req, id, result } => {
+                let key = req.to_string();
+                let Some(pending) = self.unsubscribes.get_mut(&key) else { return };
+                match result {
+                    Ok(()) => pending.done.push(id.to_string()),
+                    Err(error) => {
+                        pending.errors.insert(id.to_string(), json!(error));
+                    }
+                }
+                pending.remaining -= 1;
+                if pending.remaining == 0
+                    && let Some(pending) = self.unsubscribes.remove(&key)
+                {
+                    reply(&req, &json!({"unsubscribed": pending.done, "errors": pending.errors}));
+                }
+            }
+            Internal::Persona(owner) => {
+                if self.pending_names.remove(&owner) {
+                    let name = search::cached_name(&self.client, owner);
+                    if !name.is_empty() {
+                        self.names_ready.insert(owner.to_string(), json!(name));
+                    }
+                }
+            }
+        }
+    }
+
+    fn request_names(&mut self, owners: &[u64]) {
+        for &owner in owners {
+            if self.pending_names.contains(&owner) {
+                continue;
+            }
+            // false: Steam already has it (no callback will come)
+            if self.client.friends().request_user_information(SteamId::from_raw(owner), true) {
+                self.pending_names.insert(owner);
+            } else {
+                let name = search::cached_name(&self.client, owner);
+                if !name.is_empty() {
+                    self.names_ready.insert(owner.to_string(), json!(name));
+                }
+            }
+        }
+    }
+
+    fn tick_downloads(&mut self) {
+        let ids: Vec<u64> = self.downloads.keys().copied().collect();
+        let mut finished = Vec::new();
+        let mut required = Vec::new();
+        for id in ids {
+            let item = PublishedFileId(id);
+            let Some(download) = self.downloads.get(&id) else { continue };
+            if !matches!(download.stage, Stage::Downloading { .. }) {
+                continue;
+            }
+            if let Some(folder) = self.installed_folder(item) {
+                self.download_event(id, "installed", 1.0, "Installed", &folder);
+                if let Some(dependency) = project_dependency(&folder) {
+                    required.push((id, dependency));
+                }
+                finished.push(id);
+                continue;
+            }
+            let state = self.client.ugc().item_state(item);
+            let (current, total) = self.client.ugc().item_download_info(item).unwrap_or((0, 0));
+            let active = policy::download_active(
+                state.contains(ItemState::DOWNLOADING),
+                state.contains(ItemState::DOWNLOAD_PENDING),
+                total,
+            );
+            let progress = policy::progress_fraction(current, total);
+            let percent = (progress * 100.0).round() as i64;
+            let started = download.started;
+            let mut error = None;
+            let mut report = None;
+            if let Some(Download { stage: Stage::Downloading { idle_since, last, reported }, .. }) =
+                self.downloads.get_mut(&id)
+            {
+                if (current, total) != *last {
+                    *last = (current, total);
+                    *idle_since = None;
+                }
+                if active {
+                    *idle_since = None;
+                } else if idle_since.get_or_insert_with(Instant::now).elapsed() > IDLE_LIMIT {
+                    error = Some("Steam did not start the download (is the account that owns Wallpaper Engine logged in?)");
+                }
+                if started.elapsed() > DOWNLOAD_LIMIT {
+                    error = Some("download timed out after 30 minutes");
+                }
+                if percent != *reported {
+                    *reported = percent;
+                    report = Some(percent);
+                }
+            }
+            if let Some(error) = error {
+                self.download_event(id, "error", progress, error, "");
+                finished.push(id);
+            } else if let Some(percent) = report {
+                self.download_event(id, "downloading", progress, &format!("Downloading {percent}%"), "");
+            }
+        }
+        for id in finished {
+            self.downloads.remove(&id);
+        }
+        for (parent, child) in required {
+            self.require(parent, child);
+        }
+    }
+
+    fn flush_names(&mut self) {
+        if !self.names_ready.is_empty() {
+            let names = std::mem::take(&mut self.names_ready);
+            emit(&json!({"event": "names", "names": names}));
+        }
+    }
+}
+
+fn spawn_stdin() -> Receiver<Option<String>> {
+    let (sender, receiver) = channel();
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lock().lines() {
+            let Ok(line) = line else { break };
+            if !line.trim().is_empty() && sender.send(Some(line)).is_err() {
+                return;
+            }
+        }
+        let _ = sender.send(None);
+    });
+    receiver
+}
+
+pub fn run() -> i32 {
+    let client = match Client::init_app(APP_ID) {
+        Ok(client) => client,
+        Err(error) => {
+            emit(&json!({"event": "error", "message": format!(
+                "Steam is not running, or the account does not own Wallpaper Engine ({error})"
+            )}));
+            return 1;
+        }
+    };
+    if !client.user().logged_on() {
+        emit(&json!({"event": "error", "message": "Steam is running but not logged in"}));
+        return 1;
+    }
+
+    let (internal, internal_receiver) = channel();
+    let persona = internal.clone();
+    let _persona_callback = client.register_callback(move |change: PersonaStateChange| {
+        let _ = persona.send(Internal::Persona(change.steam_id.raw()));
+    });
+    let mut session = Session {
+        client,
+        internal,
+        downloads: HashMap::new(),
+        unsubscribes: HashMap::new(),
+        pending_names: HashSet::new(),
+        names_ready: serde_json::Map::new(),
+        last_download_tick: Instant::now(),
+    };
+    let status = session.status();
+    emit(&json!({"event": "ready", "account": status["account"], "persona": status["persona"]}));
+
+    let input = spawn_stdin();
+    loop {
+        session.client.run_callbacks();
+        while let Ok(message) = internal_receiver.try_recv() {
+            session.handle_internal(message);
+        }
+        loop {
+            match input.try_recv() {
+                Ok(Some(line)) => {
+                    if !session.handle_request(&line) {
+                        return 0;
+                    }
+                }
+                Ok(None) | Err(TryRecvError::Disconnected) => return 0,
+                Err(TryRecvError::Empty) => break,
+            }
+        }
+        if session.last_download_tick.elapsed() >= DOWNLOAD_TICK {
+            session.last_download_tick = Instant::now();
+            session.tick_downloads();
+        }
+        session.flush_names();
+        std::thread::sleep(TICK);
+    }
+}
+
+#[cfg(test)]
+#[path = "session_tests.rs"]
+mod tests;
