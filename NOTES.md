@@ -106,7 +106,7 @@ flag installed items that were removed from the Workshop, bulk remove.
 - Cause: Steam's connection flapped (Tailscale exit node on/off). connection_log showed
   `RequestWebAccessToken - can't request new access token` / `Failed to get access token for client`; Steam
   reconnected but kept the stale token, so subscribes were refused even back on the LAN. Restarting Steam fixed it.
-- Also: with the Mullvad exit node (ar-bue-wg-001) on, Steam logs on but subscribe is refused.
+- Also: with a VPN exit node on, Steam logs on but subscribe is refused.
 - Built (pill, same day): Workshop.staleLogin() turns Generic/NoConnection/Timeout/ServiceUnavailable/NotLoggedOn
   subscribe errors into a "sign-in went stale" message + needsRestart; detail panel shows Restart Steam instead
   of Try again; also next to Start Steam in the error row. restartSteam(): stops the helper, steam -shutdown,
