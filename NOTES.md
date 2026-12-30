@@ -113,3 +113,11 @@ flag installed items that were removed from the Workshop, bulk remove.
   waits for it to exit, setsid steam -silent, reconnects every 5 s (2 min max). Not yet clicked by the user.
 - Idea (not built): optionally
   route Steam CM IPs around the Tailscale exit node.
+
+## Tests without Steam (2026-12-30)
+- `cargo test` never touches Steam. session.rs keeps what can be tested apart from the connection: parse_request,
+  Download::step, read_lines, drain_input.
+- tests/no_steam.rs runs the real helper, only inside bubblewrap without home, network, IPC or host processes, so it
+  cannot find the Steam client; it is skipped where bubblewrap is missing. Never run it without that sandbox.
+- Not covered: Steam going away while a session runs (needs the real client). The session has no check for it: it
+  keeps running until stdin closes, and a search under way then may never be answered.
