@@ -206,3 +206,14 @@ impl std::io::Read for Endless {
         panic!("read on after the session was gone")
     }
 }
+
+#[test]
+fn a_line_that_is_not_utf8_does_not_end_the_session() {
+    let (sender, receiver) = channel();
+    read_lines(&b"\xff\xfe\n{\"req\":1,\"cmd\":\"status\"}\r\n"[..], &sender);
+    let bad = receiver.recv().unwrap().expect("the bad line is passed on");
+    assert!(error_of(&bad).1.starts_with("bad request: "));
+    let next = receiver.recv().unwrap().expect("the next line is still read");
+    assert_eq!(parse_request(&next), (json!(1), Ok(Command::Status)));
+    assert_eq!(receiver.recv().unwrap(), None);
+}

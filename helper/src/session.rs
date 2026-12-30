@@ -444,9 +444,12 @@ impl Session {
 
 /// Passes on every line that is not blank, then None once the input ends
 fn read_lines(input: impl BufRead, sender: &Sender<Option<String>>) {
-    for line in input.lines() {
+    for line in input.split(b'\n') {
         let Ok(line) = line else { break };
-        if !line.trim().is_empty() && sender.send(Some(line)).is_err() {
+        // bytes that are not UTF-8 make a bad request, not the end of the session
+        let line = String::from_utf8_lossy(&line);
+        let line = line.trim();
+        if !line.is_empty() && sender.send(Some(line.to_string())).is_err() {
             return;
         }
     }
