@@ -3,7 +3,7 @@
 # by the steamworks-sys crate), installed next to the binary for personal use.
 pkgname=ricelin-steam
 pkgver=0.2.0
-pkgrel=1
+pkgrel=2
 pkgdesc="Steam Workshop helper for the Pillbase shell (browse/subscribe Wallpaper Engine items via the Steam client)"
 arch=('x86_64')
 license=('MIT' 'LicenseRef-Steamworks')
