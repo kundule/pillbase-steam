@@ -22,3 +22,15 @@ fn decode_defaults_and_bounds() {
     assert_eq!(params.required_tags, vec!["Landscape", "", "Anime"]);
     assert!(params.excluded_tags.is_empty());
 }
+
+#[test]
+fn decode_ignores_wrong_types() {
+    let defaults = SearchParams::decode(&serde_json::json!({}));
+    for value in [
+        serde_json::json!(null),
+        serde_json::json!(["query"]),
+        serde_json::json!({"query": 5, "query_type": -1, "days": "3", "page": 2.5, "tags": {"a": "b"}}),
+    ] {
+        assert_eq!(SearchParams::decode(&value), defaults);
+    }
+}

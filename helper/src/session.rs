@@ -57,6 +57,40 @@ struct Download {
     started: Instant,
 }
 
+/// What a look at a running download leads to
+#[derive(Debug, PartialEq)]
+enum Step {
+    Quiet,
+    Progress(i64),
+    Failed(&'static str),
+}
+
+impl Download {
+    /// Judges Steam's latest numbers; `active` is whether Steam works on the item or has it queued
+    fn step(&mut self, now: Instant, active: bool, bytes: (u64, u64)) -> Step {
+        let Stage::Downloading { idle_since, last, reported } = &mut self.stage else { return Step::Quiet };
+        if bytes != *last {
+            *last = bytes;
+            *idle_since = None;
+        }
+        if active {
+            *idle_since = None;
+        }
+        if now.duration_since(self.started) > DOWNLOAD_LIMIT {
+            return Step::Failed("download timed out after 30 minutes");
+        }
+        if !active && now.duration_since(*idle_since.get_or_insert(now)) > IDLE_LIMIT {
+            return Step::Failed("Steam did not start the download (is the account that owns Wallpaper Engine logged in?)");
+        }
+        let percent = (policy::progress_fraction(bytes.0, bytes.1) * 100.0).round() as i64;
+        if percent == *reported {
+            return Step::Quiet;
+        }
+        *reported = percent;
+        Step::Progress(percent)
+    }
+}
+
 struct PendingUnsubscribe {
     remaining: usize,
     done: Vec<String>,
@@ -100,6 +134,40 @@ fn ids_of(request: &Value) -> Vec<u64> {
         .unwrap_or_default()
 }
 
+/// One request, checked as far as possible without Steam
+#[derive(Debug, PartialEq)]
+enum Command {
+    Status,
+    Search(SearchParams),
+    Details(Vec<u64>),
+    Inventory(Vec<u64>),
+    Subscribe(Vec<u64>),
+    Unsubscribe(Vec<u64>),
+    Quit,
+}
+
+/// The line's "req" (null if it has none) and its command, or what is wrong with it
+fn parse_request(line: &str) -> (Value, Result<Command, String>) {
+    let request: Value = match serde_json::from_str(line) {
+        Ok(value) => value,
+        Err(error) => return (Value::Null, Err(format!("bad request: {error}"))),
+    };
+    let ids = ids_of(&request);
+    let command = match request.get("cmd").and_then(Value::as_str).unwrap_or("") {
+        "status" => Ok(Command::Status),
+        "search" => Ok(Command::Search(SearchParams::decode(&request))),
+        "details" => Ok(Command::Details(ids)),
+        "inventory" => Ok(Command::Inventory(ids)),
+        "subscribe" if ids.is_empty() => Err("subscribe needs ids".into()),
+        "subscribe" => Ok(Command::Subscribe(ids)),
+        "unsubscribe" if ids.is_empty() => Err("unsubscribe needs ids".into()),
+        "unsubscribe" => Ok(Command::Unsubscribe(ids)),
+        "quit" => Ok(Command::Quit),
+        other => Err(format!("unknown command {other:?}")),
+    };
+    (request.get("req").cloned().unwrap_or(Value::Null), command)
+}
+
 /// The dependency a Wallpaper Engine preset names in its project.json (its base wallpaper), if any
 fn project_dependency(folder: &str) -> Option<u64> {
     let text = std::fs::read_to_string(Path::new(folder).join("project.json")).ok()?;
@@ -135,45 +203,31 @@ impl Session {
     }
 
     fn handle_request(&mut self, line: &str) -> bool {
-        let request: Value = match serde_json::from_str(line) {
-            Ok(value) => value,
-            Err(error) => {
-                fail(&Value::Null, &format!("bad request: {error}"));
-                return true;
-            }
-        };
-        let req = request.get("req").cloned().unwrap_or(Value::Null);
-        match request.get("cmd").and_then(Value::as_str).unwrap_or("") {
-            "status" => reply(&req, &self.status()),
-            "search" => {
+        let (req, command) = parse_request(line);
+        match command {
+            Err(error) => fail(&req, &error),
+            Ok(Command::Status) => reply(&req, &self.status()),
+            Ok(Command::Search(params)) => {
                 let internal = self.internal.clone();
-                let req = req.clone();
-                search::start_search(&self.client, &SearchParams::decode(&request), move |result| {
+                search::start_search(&self.client, &params, move |result| {
                     let _ = internal.send(Internal::Page { req, result });
                 });
             }
-            "details" => {
+            Ok(Command::Details(ids)) => {
                 let internal = self.internal.clone();
-                let req = req.clone();
-                search::start_details(&self.client, &ids_of(&request), move |result| {
+                search::start_details(&self.client, &ids, move |result| {
                     let _ = internal.send(Internal::Page { req, result });
                 });
             }
-            "inventory" => reply(&req, &self.inventory(&ids_of(&request))),
-            "subscribe" => {
-                let ids = ids_of(&request);
-                if ids.is_empty() {
-                    fail(&req, "subscribe needs ids");
-                } else {
-                    for id in &ids {
-                        self.queue_download(*id, None);
-                    }
-                    reply(&req, &json!({"queued": ids.iter().map(u64::to_string).collect::<Vec<_>>()}));
+            Ok(Command::Inventory(ids)) => reply(&req, &self.inventory(&ids)),
+            Ok(Command::Subscribe(ids)) => {
+                for id in &ids {
+                    self.queue_download(*id, None);
                 }
+                reply(&req, &json!({"queued": ids.iter().map(u64::to_string).collect::<Vec<_>>()}));
             }
-            "unsubscribe" => self.unsubscribe(&req, &ids_of(&request)),
-            "quit" => return false,
-            other => fail(&req, &format!("unknown command {other:?}")),
+            Ok(Command::Unsubscribe(ids)) => self.unsubscribe(&req, &ids),
+            Ok(Command::Quit) => return false,
         }
         true
     }
@@ -249,9 +303,6 @@ impl Session {
     }
 
     fn unsubscribe(&mut self, req: &Value, ids: &[u64]) {
-        if ids.is_empty() {
-            return fail(req, "unsubscribe needs ids");
-        }
         let key = req.to_string();
         self.unsubscribes
             .insert(key, PendingUnsubscribe { remaining: ids.len(), done: Vec::new(), errors: serde_json::Map::new() });
@@ -363,35 +414,16 @@ impl Session {
                 total,
             );
             let progress = policy::progress_fraction(current, total);
-            let percent = (progress * 100.0).round() as i64;
-            let started = download.started;
-            let mut error = None;
-            let mut report = None;
-            if let Some(Download { stage: Stage::Downloading { idle_since, last, reported }, .. }) =
-                self.downloads.get_mut(&id)
-            {
-                if (current, total) != *last {
-                    *last = (current, total);
-                    *idle_since = None;
+            let Some(download) = self.downloads.get_mut(&id) else { continue };
+            match download.step(Instant::now(), active, (current, total)) {
+                Step::Quiet => {}
+                Step::Progress(percent) => {
+                    self.download_event(id, "downloading", progress, &format!("Downloading {percent}%"), "");
                 }
-                if active {
-                    *idle_since = None;
-                } else if idle_since.get_or_insert_with(Instant::now).elapsed() > IDLE_LIMIT {
-                    error = Some("Steam did not start the download (is the account that owns Wallpaper Engine logged in?)");
+                Step::Failed(error) => {
+                    self.download_event(id, "error", progress, error, "");
+                    finished.push(id);
                 }
-                if started.elapsed() > DOWNLOAD_LIMIT {
-                    error = Some("download timed out after 30 minutes");
-                }
-                if percent != *reported {
-                    *reported = percent;
-                    report = Some(percent);
-                }
-            }
-            if let Some(error) = error {
-                self.download_event(id, "error", progress, error, "");
-                finished.push(id);
-            } else if let Some(percent) = report {
-                self.download_event(id, "downloading", progress, &format!("Downloading {percent}%"), "");
             }
         }
         for id in finished {
@@ -410,18 +442,36 @@ impl Session {
     }
 }
 
+/// Passes on every line that is not blank, then None once the input ends
+fn read_lines(input: impl BufRead, sender: &Sender<Option<String>>) {
+    for line in input.lines() {
+        let Ok(line) = line else { break };
+        if !line.trim().is_empty() && sender.send(Some(line)).is_err() {
+            return;
+        }
+    }
+    let _ = sender.send(None);
+}
+
 fn spawn_stdin() -> Receiver<Option<String>> {
     let (sender, receiver) = channel();
-    std::thread::spawn(move || {
-        for line in std::io::stdin().lock().lines() {
-            let Ok(line) = line else { break };
-            if !line.trim().is_empty() && sender.send(Some(line)).is_err() {
-                return;
-            }
-        }
-        let _ = sender.send(None);
-    });
+    std::thread::spawn(move || read_lines(std::io::stdin().lock(), &sender));
     receiver
+}
+
+/// Handles the lines that have arrived; false once the session must end (stdin closed, or `handle` said so)
+fn drain_input(input: &Receiver<Option<String>>, mut handle: impl FnMut(&str) -> bool) -> bool {
+    loop {
+        match input.try_recv() {
+            Ok(Some(line)) => {
+                if !handle(&line) {
+                    return false;
+                }
+            }
+            Ok(None) | Err(TryRecvError::Disconnected) => return false,
+            Err(TryRecvError::Empty) => return true,
+        }
+    }
 }
 
 pub fn run() -> i32 {
@@ -462,16 +512,8 @@ pub fn run() -> i32 {
         while let Ok(message) = internal_receiver.try_recv() {
             session.handle_internal(message);
         }
-        loop {
-            match input.try_recv() {
-                Ok(Some(line)) => {
-                    if !session.handle_request(&line) {
-                        return 0;
-                    }
-                }
-                Ok(None) | Err(TryRecvError::Disconnected) => return 0,
-                Err(TryRecvError::Empty) => break,
-            }
+        if !drain_input(&input, |line| session.handle_request(line)) {
+            return 0;
         }
         if session.last_download_tick.elapsed() >= DOWNLOAD_TICK {
             session.last_download_tick = Instant::now();
