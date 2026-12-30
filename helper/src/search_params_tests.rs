@@ -34,3 +34,10 @@ fn decode_ignores_wrong_types() {
         assert_eq!(SearchParams::decode(&value), defaults);
     }
 }
+
+#[test]
+fn a_huge_page_number_does_not_wrap_around() {
+    for page in [u64::from(u32::MAX) + 1, u64::MAX] {
+        assert_eq!(SearchParams::decode(&serde_json::json!({"page": page})).page, u32::MAX);
+    }
+}

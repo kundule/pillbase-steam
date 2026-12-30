@@ -18,7 +18,11 @@ impl SearchParams {
                 .and_then(serde_json::Value::as_u64)
                 .unwrap_or(7)
                 .clamp(1, 7) as u32,
-            page: value.get("page").and_then(serde_json::Value::as_u64).unwrap_or(1).max(1) as u32,
+            page: value
+                .get("page")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(1)
+                .clamp(1, u64::from(u32::MAX)) as u32,
             required_tags: tags(value, "tags"),
             excluded_tags: tags(value, "excluded_tags"),
         }
