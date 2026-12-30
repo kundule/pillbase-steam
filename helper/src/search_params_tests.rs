@@ -41,3 +41,13 @@ fn a_huge_page_number_does_not_wrap_around() {
         assert_eq!(SearchParams::decode(&serde_json::json!({"page": page})).page, u32::MAX);
     }
 }
+
+#[test]
+fn text_for_steam_has_no_nul() {
+    let params = SearchParams::decode(&serde_json::json!({
+        "query": "sci\0fi", "tags": ["Sci\0-Fi", "\0"], "excluded_tags": ["\0Anime"]
+    }));
+    assert_eq!(params.query, "scifi");
+    assert_eq!(params.required_tags, ["Sci-Fi", ""]);
+    assert_eq!(params.excluded_tags, ["Anime"]);
+}

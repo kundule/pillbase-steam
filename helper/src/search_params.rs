@@ -11,7 +11,7 @@ pub struct SearchParams {
 impl SearchParams {
     pub fn decode(value: &serde_json::Value) -> Self {
         Self {
-            query: value.get("query").and_then(serde_json::Value::as_str).unwrap_or("").to_string(),
+            query: without_nul(value.get("query").and_then(serde_json::Value::as_str).unwrap_or("")),
             query_type: value.get("query_type").and_then(serde_json::Value::as_u64).unwrap_or(3),
             trend_days: value
                 .get("days")
@@ -29,11 +29,16 @@ impl SearchParams {
     }
 }
 
+/// Steam takes C strings: a NUL inside one would panic in steamworks and end the helper
+fn without_nul(text: &str) -> String {
+    text.replace('\0', "")
+}
+
 fn tags(value: &serde_json::Value, key: &str) -> Vec<String> {
     value
         .get(key)
         .and_then(serde_json::Value::as_array)
-        .map(|array| array.iter().filter_map(|tag| tag.as_str().map(String::from)).collect())
+        .map(|array| array.iter().filter_map(|tag| tag.as_str().map(without_nul)).collect())
         .unwrap_or_default()
 }
 
