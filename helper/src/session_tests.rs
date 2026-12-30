@@ -217,3 +217,15 @@ fn a_line_that_is_not_utf8_does_not_end_the_session() {
     assert_eq!(parse_request(&next), (json!(1), Ok(Command::Status)));
     assert_eq!(receiver.recv().unwrap(), None);
 }
+
+#[test]
+fn a_subscribe_steam_never_answers_fails() {
+    let start = Instant::now();
+    let mut download = Download { required_by: None, stage: Stage::Subscribing, started: start };
+    assert_eq!(download.step(start + Duration::from_secs(20), false, (0, 0)), Step::Quiet);
+    // the shell offers to restart Steam for exactly this message
+    assert_eq!(
+        download.step(start + Duration::from_secs(21), false, (0, 0)),
+        Step::Failed("subscribe failed: Timeout")
+    );
+}

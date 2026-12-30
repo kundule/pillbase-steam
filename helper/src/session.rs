@@ -35,6 +35,8 @@ const TICK: Duration = Duration::from_millis(50);
 const DOWNLOAD_TICK: Duration = Duration::from_millis(250);
 /// Steam has not started a download it accepted: give up (upstream's rule)
 const IDLE_LIMIT: Duration = Duration::from_secs(15);
+/// Steam never answered a subscribe (connection lost): give up, as the one-shot command does
+const SUBSCRIBE_LIMIT: Duration = Duration::from_secs(20);
 const DOWNLOAD_LIMIT: Duration = Duration::from_mins(30);
 
 /// Results of Steam callbacks, handed from the callback closures to the session loop
@@ -68,7 +70,10 @@ enum Step {
 impl Download {
     /// Judges Steam's latest numbers; `active` is whether Steam works on the item or has it queued
     fn step(&mut self, now: Instant, active: bool, bytes: (u64, u64)) -> Step {
-        let Stage::Downloading { idle_since, last, reported } = &mut self.stage else { return Step::Quiet };
+        let Stage::Downloading { idle_since, last, reported } = &mut self.stage else {
+            let waited = now.duration_since(self.started);
+            return if waited > SUBSCRIBE_LIMIT { Step::Failed("subscribe failed: Timeout") } else { Step::Quiet };
+        };
         if bytes != *last {
             *last = bytes;
             *idle_since = None;
@@ -395,10 +400,9 @@ impl Session {
         for id in ids {
             let item = PublishedFileId(id);
             let Some(download) = self.downloads.get(&id) else { continue };
-            if !matches!(download.stage, Stage::Downloading { .. }) {
-                continue;
-            }
-            if let Some(folder) = self.installed_folder(item) {
+            if matches!(download.stage, Stage::Downloading { .. })
+                && let Some(folder) = self.installed_folder(item)
+            {
                 self.download_event(id, "installed", 1.0, "Installed", &folder);
                 if let Some(dependency) = project_dependency(&folder) {
                     required.push((id, dependency));
